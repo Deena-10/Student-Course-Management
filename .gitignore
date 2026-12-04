@@ -2,35 +2,46 @@
 venv/
 .venv/
 env/
-
 # Python cache
 __pycache__/
 *.py[cod]
 *$py.class
-
 # Environment variables and secrets
 .env
 .env.*
 !.env.example
-
 # IDE settings
 .idea/
 .vscode/
-
 # Logs
 *.log
 logs/
-
 # Backup files
 *.bak
 *.old
 *.backup
-
 # OS files
 .DS_Store
 Thumbs.db
-
 # Test cache
 .pytest_cache/
 .coverage
 htmlcov/
+# Rebuilt by the agents on every run
+generated/
+output/
+
+# Java / Maven
+target/
+*.class
+*.jar
+*.iml
+
+# Frontend
+node_modules/
+dist/
+build/
+.vite/
+.next/
+npm-debug.log*
+*.local
