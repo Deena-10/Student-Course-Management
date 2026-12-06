@@ -38,6 +38,9 @@ class AgentState(TypedDict):
     build_ok: bool
     build_log: str
     code_round: int         # code fix rounds used
+    publish_enabled: bool   # copy a successful build into backend/
+    publish_force: bool     # overwrite backend/ even with uncommitted changes
+    publish_message: str
 
 
 # ---------------------------------------------------------------- Architect
@@ -146,6 +149,18 @@ def code_fixer_node(state: AgentState):
     return {"code_round": state["code_round"] + 1}
 
 
+def publish_node(state: AgentState):
+    print("\nPublish step: copying the project into backend/...")
+    if not state["publish_enabled"]:
+        msg = "Skipped (publishing is turned off)."
+    else:
+        _, msg = coder.publish(
+            Path(state["project_dir"]), coder.BACKEND_DIR, force=state["publish_force"]
+        )
+    print("  " + msg)
+    return {"publish_message": msg}
+
+
 # ------------------------------------------------------------------ Routing
 def route_after_review(state: AgentState):
     if state["review_status"] == "APPROVED":
@@ -157,7 +172,7 @@ def route_after_review(state: AgentState):
 
 def route_after_build(state: AgentState):
     if state["build_ok"]:
-        return END
+        return "publish"
     if state["code_round"] >= coder.MAX_CODE_FIX_ROUNDS:
         return END
     if not coder.parse_errors(state["build_log"]):
@@ -174,6 +189,7 @@ graph_builder.add_node("debugger", debugger_node)
 graph_builder.add_node("coder", coder_node)
 graph_builder.add_node("build", build_node)
 graph_builder.add_node("code_fixer", code_fixer_node)
+graph_builder.add_node("publish", publish_node)
 
 graph_builder.add_edge(START, "architect")
 graph_builder.add_edge("architect", "developer")
@@ -185,8 +201,10 @@ graph_builder.add_conditional_edges(
 graph_builder.add_edge("debugger", "reviewer")
 graph_builder.add_edge("coder", "build")
 graph_builder.add_conditional_edges(
-    "build", route_after_build, {"code_fixer": "code_fixer", END: END}
+    "build", route_after_build,
+    {"publish": "publish", "code_fixer": "code_fixer", END: END},
 )
+graph_builder.add_edge("publish", END)
 graph_builder.add_edge("code_fixer", "build")
 
 workflow = graph_builder.compile()

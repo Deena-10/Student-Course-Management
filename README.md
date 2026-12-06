@@ -62,15 +62,15 @@ Ai-project/
 │   ├── coder.py          #   code generation, templates, Maven build
 │   ├── checks.py         #   rule-based reviewer checks
 │   └── llm.py            #   local Ollama helper
-├── backend/              # the Spring Boot project (kept in Git)
+├── backend/              # the Spring Boot project (kept in Git, updated by the agents)
 ├── frontend/             # web UI for the API (in progress)
-├── generated/            # rebuilt on every run, not in Git
-├── output/               # run reports, not in Git
+├── generated/            # work area, rebuilt on every run (not in Git)
+├── output/               # run reports (not in Git)
 ├── requirements.txt
 └── README.md
 ```
 
-> `generated/` is wiped and rebuilt every time the agents run. Copy code you want to keep into `backend/`.
+> `generated/` is a work area that is wiped and rebuilt on every run. When a build succeeds, the agents copy the project into `backend/` for you, and Git keeps the history.
 
 ---
 
@@ -109,7 +109,18 @@ From the project root:
 python LocalJavaAI-Team\main.py
 ```
 
-The first run takes a while because Maven downloads the Spring Boot libraries. At the end you should see `Build result : SUCCESS`. The generated project is in `generated\student-course-system`, and reports are saved in `output\`.
+The first run takes a while because Maven downloads the Spring Boot libraries. At the end you should see `Build result : SUCCESS`, and the project is copied into `backend\` automatically. Reports are saved in `output\`.
+
+**Safe by default.** The copy only happens when the build succeeds. It replaces `src\`, `pom.xml` and `README.md` in `backend\` and leaves any other files there alone. If `backend\` has uncommitted changes, the agents refuse to overwrite them: commit first, or choose an option below.
+
+| Option | What it does |
+|---|---|
+| `--no-publish` | Generate and build, but leave `backend\` untouched |
+| `--force` | Overwrite `backend\` even if it has uncommitted changes |
+
+```powershell
+python LocalJavaAI-Team\main.py --no-publish
+```
 
 ### 3. Run the backend
 

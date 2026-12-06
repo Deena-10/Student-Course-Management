@@ -19,7 +19,11 @@ import llm
 # newer line (4.x renamed some starters, so check its migration guide first).
 SPRING_BOOT_VERSION = "3.5.16"
 BASE_PACKAGE = "com.example.studentcourse"
-PROJECT_DIR = Path("generated") / "student-course-system"
+# Folders are anchored to the repository root (the parent of LocalJavaAI-Team),
+# so the result is the same no matter which folder you run the script from.
+ROOT = Path(__file__).resolve().parent.parent
+PROJECT_DIR = ROOT / "generated" / "student-course-system"   # rebuilt on every run
+BACKEND_DIR = ROOT / "backend"                                # the copy you keep in Git
 MAX_CODE_FIX_ROUNDS = 2
 
 CODE_SYSTEM = (
@@ -238,13 +242,11 @@ def clean_java(raw: str, package: str) -> str:
 
 def write_project() -> dict[str, str]:
     """Create the project skeleton and generate every Java file."""
-    if PROJECT_DIR.exists():                              # keep the last project as a backup
-        previous = PROJECT_DIR.with_name(PROJECT_DIR.name + "_previous")
-        shutil.rmtree(previous, ignore_errors=True)
-        try:
-            PROJECT_DIR.rename(previous)
-        except OSError:                                    # e.g. folder open in an editor
-            shutil.rmtree(PROJECT_DIR, ignore_errors=True)
+    # generated/ is only a work area. A successful build is copied to backend/
+    # (see publish below) and Git keeps the history, so no backup folder is needed.
+    shutil.rmtree(PROJECT_DIR, ignore_errors=True)
+    if PROJECT_DIR.exists():
+        print(f"  Warning: could not fully clear {PROJECT_DIR} (is it open in another program?)")
 
     _write(PROJECT_DIR / "pom.xml", POM.replace("__SB_VERSION__", SPRING_BOOT_VERSION))
     _write(PROJECT_DIR / "src/main/resources/application.properties", APP_PROPERTIES)
@@ -339,3 +341,42 @@ Return the complete corrected {fname}. Change only what is needed to fix the err
         path.write_text(clean_java(raw, package), encoding="utf-8")
         fixed.append(fname)
     return fixed
+
+
+# ----------------------------------------------------------------- publish
+def _git_has_changes(path: Path) -> bool:
+    """True if `path` has uncommitted changes in Git. False if Git is unavailable."""
+    try:
+        p = subprocess.run(
+            ["git", "status", "--porcelain", "--", str(path)],
+            cwd=path.parent, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return p.returncode == 0 and bool(p.stdout.strip())
+
+
+def publish(src: Path, dest: Path, force: bool = False) -> tuple[bool, str]:
+    """Copy the built project from generated/ into backend/.
+
+    Replaces src/, pom.xml and README.md. Anything else in backend/ is left alone.
+    Refuses to run if backend/ has uncommitted changes, unless force=True.
+    """
+    if not (src / "pom.xml").exists():
+        return False, f"Nothing to publish: {src / 'pom.xml'} not found."
+
+    if not force and dest.exists() and _git_has_changes(dest):
+        return False, (
+            "Not published: backend/ has uncommitted changes that would be overwritten.\n"
+            "   Commit them first (git add backend; git commit -m \"...\"), "
+            "or run again with --force."
+        )
+
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(dest / "src", ignore_errors=True)       # drop files the new version no longer has
+    shutil.copytree(src / "src", dest / "src")
+    for name in ("pom.xml", "README.md"):
+        if (src / name).exists():
+            shutil.copy2(src / name, dest / name)
+    return True, f"Published to {dest}"
