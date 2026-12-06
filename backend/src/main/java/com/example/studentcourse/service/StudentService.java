@@ -38,8 +38,7 @@ public class StudentService {
     }
 
     public void delete(Long id) {
-        Student student = studentRepository.findById(id)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Student not found"));
-        studentRepository.delete(student);
+        studentRepository.findById(id)
+                .ifPresent(studentRepository::delete);
     }
 }

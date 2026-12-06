@@ -2,7 +2,6 @@ package com.example.studentcourse.controller;
 
 import com.example.studentcourse.entity.Course;
 import com.example.studentcourse.service.CourseService;
-import jakarta.persistence.EntityNotFoundException;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
@@ -11,7 +10,6 @@ import java.util.List;
 @RestController
 @RequestMapping("/api/courses")
 public class CourseController {
-
     private final CourseService courseService;
 
     public CourseController(CourseService courseService) {
@@ -30,13 +28,13 @@ public class CourseController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public Course create(@RequestBody Course course) {
-        return courseService.create(course);
+    public Course create(@RequestBody Course item) {
+        return courseService.create(item);
     }
 
     @PutMapping("/{id}")
-    public Course update(@PathVariable Long id, @RequestBody Course course) {
-        return courseService.update(id, course);
+    public Course update(@PathVariable Long id, @RequestBody Course item) {
+        return courseService.update(id, item);
     }
 
     @DeleteMapping("/{id}")
