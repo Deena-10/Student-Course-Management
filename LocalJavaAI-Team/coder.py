@@ -86,16 +86,6 @@ FILES = [
      "a public no-argument constructor; getters and setters for all fields. "
      "Student and Course are in the same package.", ["Student", "Course"]),
 
-    ("repository", "StudentRepository",
-     "public interface StudentRepository extends JpaRepository<Student, Long>, no extra methods.",
-     ["Student"]),
-    ("repository", "CourseRepository",
-     "public interface CourseRepository extends JpaRepository<Course, Long>, no extra methods.",
-     ["Course"]),
-    ("repository", "EnrollmentRepository",
-     "public interface EnrollmentRepository extends JpaRepository<Enrollment, Long>, no extra methods.",
-     ["Enrollment"]),
-
     ("service", "StudentService", _crud_service("Student", "name and email"),
      ["Student", "StudentRepository"]),
     ("service", "CourseService", _crud_service("Course", "title and description"),
@@ -123,6 +113,17 @@ FILES = [
 ]
 
 # ----------------------------------------------------------------- templates
+# Repositories are always this exact pattern, so a template is safer than the LLM.
+# (A model once wrote one without JpaRepository, and nothing could call findAll().)
+REPOSITORY = f"""package {BASE_PACKAGE}.repository;
+
+import {BASE_PACKAGE}.entity.__E__;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+public interface __E__Repository extends JpaRepository<__E__, Long> {{
+}}
+"""
+
 POM = """<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -160,6 +161,11 @@ POM = """<?xml version="1.0" encoding="UTF-8"?>
       <artifactId>postgresql</artifactId>
       <scope>runtime</scope>
     </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
@@ -181,6 +187,7 @@ APP_PROPERTIES = """spring.datasource.url=jdbc:postgresql://${DB_HOST:localhost}
 spring.datasource.username=${DB_USER:postgres}
 spring.datasource.password=${DB_PASSWORD:change_me}
 server.port=${SERVER_PORT:8080}
+app.cors.allowed-origins=${CORS_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
 spring.jpa.hibernate.ddl-auto=update
 spring.jpa.show-sql=true
 """
@@ -194,6 +201,29 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 public class StudentCourseApplication {{
     public static void main(String[] args) {{
         SpringApplication.run(StudentCourseApplication.class, args);
+    }}
+}}
+"""
+
+# Lets the React frontend (a different port) call the API from the browser.
+WEB_CONFIG = f"""package {BASE_PACKAGE}.config;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.servlet.config.annotation.CorsRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+
+@Configuration
+public class WebConfig implements WebMvcConfigurer {{
+
+    @Value("${{app.cors.allowed-origins}}")
+    private String[] allowedOrigins;
+
+    @Override
+    public void addCorsMappings(CorsRegistry registry) {{
+        registry.addMapping("/api/**")
+                .allowedOrigins(allowedOrigins)
+                .allowedMethods("GET", "POST", "PUT", "DELETE");
     }}
 }}
 """
@@ -253,8 +283,15 @@ def write_project() -> dict[str, str]:
     _write(PROJECT_DIR / "README.md", README)
     java_root = PROJECT_DIR / "src/main/java" / Path(*BASE_PACKAGE.split("."))
     _write(java_root / "StudentCourseApplication.java", MAIN_CLASS)
+    _write(java_root / "config" / "WebConfig.java", WEB_CONFIG)
 
     written: dict[str, str] = {}
+    for entity in ("Student", "Course", "Enrollment"):
+        code = REPOSITORY.replace("__E__", entity)
+        written[f"{entity}Repository"] = code
+        _write(java_root / "repository" / f"{entity}Repository.java", code)
+    print("  Repositories written from templates")
+
     for sub, name, req, related in FILES:
         print(f"  Writing {sub}/{name}.java")
         context = "\n\n".join(f"// {r}.java\n{written[r]}" for r in related if r in written)
@@ -276,22 +313,27 @@ in a different package):
 
 
 # ------------------------------------------------------------------- maven
+def run_cmd(cmd: list[str], cwd: Path, timeout: int) -> tuple[bool, str]:
+    """Run a command (mvn, npm...) and return (success, combined output)."""
+    try:
+        p = subprocess.run(
+            cmd, cwd=cwd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
+            shell=(os.name == "nt"),
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"{Path(cmd[0]).stem} timed out after {timeout // 60} minutes"
+    return p.returncode == 0, (p.stdout or "") + (p.stderr or "")
+
+
 def run_maven(project_dir: Path) -> tuple[bool, str]:
     mvn = shutil.which("mvn")
     if not mvn:
         return False, "mvn was not found on PATH"
-    try:
-        p = subprocess.run(
-            [mvn, "-B", "-q", "compile"],
-            cwd=project_dir, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=900,
-            shell=(os.name == "nt"),
-        )
-    except subprocess.TimeoutExpired:
-        return False, "mvn timed out after 15 minutes"
-    return p.returncode == 0, (p.stdout or "") + (p.stderr or "")
+    return run_cmd([mvn, "-B", "-q", "compile"], project_dir, 900)
 
 
+_DETAIL = re.compile(r"^(?:\[ERROR\])?\s+(symbol|location|required|found|reason):")
 _ERR = re.compile(r"\[ERROR\]\s+(?P<file>.+?\.java):\[\d+,\d+\]")
 
 
@@ -306,12 +348,28 @@ def parse_errors(log: str) -> dict[str, str]:
         fname = re.split(r"[\\/]", m.group("file"))[-1]
         block = [line.strip()]
         for nxt in lines[i + 1:i + 4]:                    # "symbol:" / "location:" lines
-            if nxt.startswith("[ERROR]   ") and not _ERR.search(nxt):
-                block.append(nxt.strip())
+            if _DETAIL.match(nxt):
+                block.append(re.sub(r"^\[ERROR\]\s*", "", nxt.strip()))
             else:
                 break
         result.setdefault(fname, []).extend(block)
-    return {f: "\n".join(errs[:12]) for f, errs in result.items()}
+    return {f: "\n".join(dict.fromkeys(errs))[:2500] for f, errs in result.items()}
+
+
+def _related_sources(project_dir: Path, errs: str, own_name: str) -> str:
+    """Source of other project classes named in the errors (read-only context)."""
+    root = project_dir / "src" / "main" / "java"
+    out, seen = [], {own_name.removesuffix(".java")}
+    for token in re.findall(r"\b([A-Z][A-Za-z0-9]+)\b", errs):
+        if token in seen:
+            continue
+        seen.add(token)
+        path = next(root.rglob(f"{token}.java"), None)
+        if path is not None:
+            out.append(f"// {token}.java\n{path.read_text(encoding='utf-8')}")
+        if len(out) == 4:
+            break
+    return "\n\n".join(out)
 
 
 def fix_files(project_dir: Path, log: str) -> list[str]:
@@ -324,6 +382,7 @@ def fix_files(project_dir: Path, log: str) -> list[str]:
         src = path.read_text(encoding="utf-8")
         pkg = re.search(r"^\s*package\s+([\w.]+);", src, re.M)
         package = pkg.group(1) if pkg else BASE_PACKAGE
+        related = _related_sources(project_dir, errs, fname)
         print(f"  Fixing {fname}")
         prompt = f"""{CONTRACT}
 
@@ -335,6 +394,11 @@ FILE {fname}:
 COMPILER ERRORS:
 {errs}
 
+OTHER PROJECT FILES NAMED IN THE ERRORS (read-only, do not change them):
+{related or '(none)'}
+
+If an error says a method or field does not exist on another class, change THIS file
+so that it only uses methods and fields that really exist in that class above.
 Return the complete corrected {fname}. Change only what is needed to fix the errors."""
         raw = llm.ask(prompt, temperature=0.1, system=CODE_SYSTEM,
                       num_ctx=6144, num_predict=1500)
@@ -357,26 +421,36 @@ def _git_has_changes(path: Path) -> bool:
     return p.returncode == 0 and bool(p.stdout.strip())
 
 
-def publish(src: Path, dest: Path, force: bool = False) -> tuple[bool, str]:
-    """Copy the built project from generated/ into backend/.
+def publish(
+        src: Path,
+        dest: Path,
+        force: bool = False,
+        dirs: tuple[str, ...] = ("src",),
+        files: tuple[str, ...] = ("pom.xml", "README.md"),
+) -> tuple[bool, str]:
+    """Copy a built project from generated/ into its Git folder (backend/ or frontend/).
 
-    Replaces src/, pom.xml and README.md. Anything else in backend/ is left alone.
-    Refuses to run if backend/ has uncommitted changes, unless force=True.
+    Replaces the folders in `dirs` and the files in `files`. Anything else in the
+    destination is left alone. Refuses to run if the destination has uncommitted
+    changes, unless force=True.
     """
-    if not (src / "pom.xml").exists():
-        return False, f"Nothing to publish: {src / 'pom.xml'} not found."
+    label = dest.name
+    if not (src / dirs[0]).exists():
+        return False, f"Nothing to publish: {src / dirs[0]} not found."
 
     if not force and dest.exists() and _git_has_changes(dest):
         return False, (
-            "Not published: backend/ has uncommitted changes that would be overwritten.\n"
-            "   Commit them first (git add backend; git commit -m \"...\"), "
+            f"Not published: {label}/ has uncommitted changes that would be overwritten.\n"
+            f"   Commit them first (git add {label}; git commit -m \"...\"), "
             "or run again with --force."
         )
 
     dest.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(dest / "src", ignore_errors=True)       # drop files the new version no longer has
-    shutil.copytree(src / "src", dest / "src")
-    for name in ("pom.xml", "README.md"):
+    for d in dirs:                                         # drop files the new version no longer has
+        shutil.rmtree(dest / d, ignore_errors=True)
+        if (src / d).exists():
+            shutil.copytree(src / d, dest / d)
+    for name in files:
         if (src / name).exists():
             shutil.copy2(src / name, dest / name)
     return True, f"Published to {dest}"

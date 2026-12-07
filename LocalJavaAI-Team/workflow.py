@@ -4,7 +4,9 @@ from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
 
 import coder
+import frontend
 import llm
+import tester
 from checks import check_document
 
 MAX_FIX_ROUNDS = 2
@@ -27,6 +29,7 @@ SPEC = """PROJECT SPEC (this is the complete scope):
 
 class AgentState(TypedDict):
     task: str
+    # design phase
     architecture: str
     development_plan: str
     review: str
@@ -34,13 +37,39 @@ class AgentState(TypedDict):
     issues: list[str]
     corrections: str        # log of what the debugger changed
     iteration: int          # design fix rounds used
-    project_dir: str        # where the Maven project was generated
+    # backend code
+    project_dir: str
     build_ok: bool
     build_log: str
-    code_round: int         # code fix rounds used
-    publish_enabled: bool   # copy a successful build into backend/
-    publish_force: bool     # overwrite backend/ even with uncommitted changes
+    code_round: int
+    # unit tests
+    run_tests: bool
+    test_ok: bool
+    test_log: str
+    test_round: int
+    # frontend
+    run_frontend: bool
+    front_ok: bool
+    front_log: str
+    front_round: int
+    # publishing
+    publish_enabled: bool
+    publish_force: bool
     publish_message: str
+
+
+def new_state(task: str, publish: bool = True, force: bool = False,
+              tests: bool = True, front: bool = True) -> AgentState:
+    """A complete starting state, so callers never miss a field."""
+    return {
+        "task": task,
+        "architecture": "", "development_plan": "", "review": "", "review_status": "",
+        "issues": [], "corrections": "", "iteration": 0,
+        "project_dir": "", "build_ok": False, "build_log": "", "code_round": 0,
+        "run_tests": tests, "test_ok": False, "test_log": "", "test_round": 0,
+        "run_frontend": front, "front_ok": False, "front_log": "", "front_round": 0,
+        "publish_enabled": publish, "publish_force": force, "publish_message": "",
+    }
 
 
 # ---------------------------------------------------------------- Architect
@@ -128,7 +157,7 @@ def debugger_node(state: AgentState):
     return update
 
 
-# -------------------------------------------------- Coder / Build / Code fixer
+# ------------------------------------------------ Coder / Build / Code fixer
 def coder_node(state: AgentState):
     print("\nCoder Agent is working...")
     coder.write_project()
@@ -149,19 +178,95 @@ def code_fixer_node(state: AgentState):
     return {"code_round": state["code_round"] + 1}
 
 
+# ------------------------------------------------------------- Unit tests
+def tester_node(state: AgentState):
+    print("\nTest Writer Agent is working...")
+    tester.write_tests(Path(state["project_dir"]))
+    return {"test_round": 0}
+
+
+def test_run_node(state: AgentState):
+    print("\nTest step: running mvn test...")
+    ok, log = tester.run_tests(Path(state["project_dir"]))
+    print("  Tests:", "PASSED" if ok else "FAILED")
+    return {"test_ok": ok, "test_log": log}
+
+
+def test_fixer_node(state: AgentState):
+    print(f"\nTest Fixer Agent is working... (round {state['test_round'] + 1})")
+    tester.fix_tests(Path(state["project_dir"]), state["test_log"])
+    return {"test_round": state["test_round"] + 1}
+
+
+# ---------------------------------------------------------------- Frontend
+def frontend_node(state: AgentState):
+    print("\nFrontend Agent is working...")
+    if not frontend.npm_available():
+        return {
+            "front_ok": False, "front_round": 0,
+            "front_log": "SKIPPED: npm was not found. Install Node.js (LTS) from "
+                         "https://nodejs.org, open a new terminal and run again.",
+        }
+    frontend.write_frontend()
+    return {"front_round": 0, "front_log": ""}
+
+
+def front_build_node(state: AgentState):
+    print("\nFrontend build step: npm install + npm run build "
+          "(the first run downloads packages)...")
+    ok, log = frontend.run_build(frontend.FRONT_PROJECT_DIR)
+    print("  Frontend build:", "SUCCESS" if ok else "FAILED")
+    return {"front_ok": ok, "front_log": log}
+
+
+def front_fixer_node(state: AgentState):
+    print(f"\nFrontend Fixer Agent is working... (round {state['front_round'] + 1})")
+    frontend.fix_files(frontend.FRONT_PROJECT_DIR, state["front_log"])
+    return {"front_round": state["front_round"] + 1}
+
+
+# ------------------------------------------------------------------ Publish
 def publish_node(state: AgentState):
-    print("\nPublish step: copying the project into backend/...")
+    print("\nPublish step: copying finished projects into backend/ and frontend/...")
+    lines: list[str] = []
+
     if not state["publish_enabled"]:
-        msg = "Skipped (publishing is turned off)."
+        lines.append("Skipped (publishing is turned off).")
     else:
-        _, msg = coder.publish(
-            Path(state["project_dir"]), coder.BACKEND_DIR, force=state["publish_force"]
-        )
-    print("  " + msg)
+        force = state["publish_force"]
+        tests_ok = (not state["run_tests"]) or state["test_ok"]
+        if tests_ok:
+            _, msg = coder.publish(Path(state["project_dir"]), coder.BACKEND_DIR, force=force)
+            lines.append("Backend : " + msg)
+        else:
+            lines.append("Backend : not published, the unit tests did not pass "
+                         "(see output/test_log.txt).")
+
+        if state["run_frontend"]:
+            if state["front_ok"]:
+                _, msg = coder.publish(
+                    frontend.FRONT_PROJECT_DIR, frontend.FRONTEND_DIR, force=force,
+                    dirs=("src",), files=frontend.PUBLISH_FILES,
+                )
+                lines.append("Frontend: " + msg)
+            elif state["front_log"].startswith("SKIPPED"):
+                lines.append("Frontend: skipped, Node.js (npm) is not installed.")
+            else:
+                lines.append("Frontend: not published, it did not build (see output/front_log.txt).")
+
+    msg = "\n".join(lines)
+    print("  " + msg.replace("\n", "\n  "))
     return {"publish_message": msg}
 
 
 # ------------------------------------------------------------------ Routing
+# Rule of thumb: a failing step is retried while fix rounds remain and the errors
+# point at files the agents wrote. Otherwise the pipeline moves on, and the
+# publish step only copies the parts whose own checks passed.
+def _after_backend(state: AgentState) -> str:
+    return "frontend" if state["run_frontend"] else "publish"
+
+
 def route_after_review(state: AgentState):
     if state["review_status"] == "APPROVED":
         return "coder"
@@ -172,7 +277,7 @@ def route_after_review(state: AgentState):
 
 def route_after_build(state: AgentState):
     if state["build_ok"]:
-        return "publish"
+        return "tester" if state["run_tests"] else _after_backend(state)
     if state["code_round"] >= coder.MAX_CODE_FIX_ROUNDS:
         return END
     if not coder.parse_errors(state["build_log"]):
@@ -180,16 +285,41 @@ def route_after_build(state: AgentState):
     return "code_fixer"
 
 
+def route_after_tests(state: AgentState):
+    if state["test_ok"]:
+        return _after_backend(state)
+    if state["test_round"] >= tester.MAX_TEST_FIX_ROUNDS:
+        return _after_backend(state)
+    if not tester.parse_failures(state["test_log"], Path(state["project_dir"])):
+        return _after_backend(state)
+    return "test_fixer"
+
+
+def route_after_frontend_gen(state: AgentState):
+    return "publish" if state["front_log"].startswith("SKIPPED") else "front_build"
+
+
+def route_after_front_build(state: AgentState):
+    if state["front_ok"]:
+        return "publish"
+    if state["front_round"] >= frontend.MAX_FRONT_FIX_ROUNDS:
+        return "publish"
+    if not frontend.parse_errors(state["front_log"]):
+        return "publish"        # npm/network problem, not something the LLM can fix
+    return "front_fixer"
+
+
 # -------------------------------------------------------------------- Graph
 graph_builder = StateGraph(AgentState)
-graph_builder.add_node("architect", architect_node)
-graph_builder.add_node("developer", developer_node)
-graph_builder.add_node("reviewer", reviewer_node)
-graph_builder.add_node("debugger", debugger_node)
-graph_builder.add_node("coder", coder_node)
-graph_builder.add_node("build", build_node)
-graph_builder.add_node("code_fixer", code_fixer_node)
-graph_builder.add_node("publish", publish_node)
+for name, fn in [
+    ("architect", architect_node), ("developer", developer_node),
+    ("reviewer", reviewer_node), ("debugger", debugger_node),
+    ("coder", coder_node), ("build", build_node), ("code_fixer", code_fixer_node),
+    ("tester", tester_node), ("test_run", test_run_node), ("test_fixer", test_fixer_node),
+    ("frontend", frontend_node), ("front_build", front_build_node),
+    ("front_fixer", front_fixer_node), ("publish", publish_node),
+]:
+    graph_builder.add_node(name, fn)
 
 graph_builder.add_edge(START, "architect")
 graph_builder.add_edge("architect", "developer")
@@ -202,9 +332,28 @@ graph_builder.add_edge("debugger", "reviewer")
 graph_builder.add_edge("coder", "build")
 graph_builder.add_conditional_edges(
     "build", route_after_build,
-    {"publish": "publish", "code_fixer": "code_fixer", END: END},
+    {"tester": "tester", "frontend": "frontend", "publish": "publish",
+     "code_fixer": "code_fixer", END: END},
 )
-graph_builder.add_edge("publish", END)
 graph_builder.add_edge("code_fixer", "build")
+
+graph_builder.add_edge("tester", "test_run")
+graph_builder.add_conditional_edges(
+    "test_run", route_after_tests,
+    {"test_fixer": "test_fixer", "frontend": "frontend", "publish": "publish"},
+)
+graph_builder.add_edge("test_fixer", "test_run")
+
+graph_builder.add_conditional_edges(
+    "frontend", route_after_frontend_gen,
+    {"front_build": "front_build", "publish": "publish"},
+)
+graph_builder.add_conditional_edges(
+    "front_build", route_after_front_build,
+    {"front_fixer": "front_fixer", "publish": "publish"},
+)
+graph_builder.add_edge("front_fixer", "front_build")
+
+graph_builder.add_edge("publish", END)
 
 workflow = graph_builder.compile()
