@@ -4,6 +4,7 @@
   from templates, because a wrong type or URL there breaks every page.
 - The four UI files (3 pages + App.tsx) are written by the local LLM against
   the exact types and API client shown to it.
+- Imports in the page files are rewritten by Python (see fix_tsx).
 - `npm run build` (tsc + vite) is the check; type errors go back to the LLM.
 """
 import re
@@ -271,9 +272,10 @@ FRONT_CONTRACT = f"""FRONTEND CONTRACT (every file must follow it exactly):
 - Never use the type `any`.
 - Import types from "../types" (pages) and the API client from "../api" (pages).
   Use ONLY the functions that exist in api.ts below.
-- Use only these CSS class names (they are defined in index.css): container, nav,
-  tab, active, card, form-row, btn, btn-danger, error. Plain table, th, td, input
-  and select elements are already styled.
+- CSS class names are plain strings for className. They are NOT types or
+  components, so never import them. Allowed: container, nav, tab, active, card,
+  form-row, btn, btn-danger, error. Plain table, th, td, input and select
+  elements are already styled.
 - When catching an error show: err instanceof Error ? err.message : "Something went wrong".
 
 src/types.ts:
@@ -340,6 +342,37 @@ def clean_tsx(raw: str) -> str:
     return code + "\n"
 
 
+def fix_tsx(code: str, rel: str) -> str:
+    """Correct imports and error types in page files."""
+    if "/pages/" not in rel:
+        return code
+
+    # remove the model's imports, then add correct ones
+    code = re.sub(
+        r"""(?m)^\s*import\s[^;'"]*?from\s*["'](?:react|\.\./types|\.\./api)["'];?[ \t]*\n?""",
+        "", code)
+
+    head = []
+    if re.search(r"\bReact\.", code):
+        head.append('import React from "react";')
+    hooks = [h for h in ("useState", "useEffect", "useCallback", "useMemo", "useRef",
+                         "FormEvent", "ChangeEvent")
+             if re.search(rf"(?<![\w.]){h}\b", code)]
+    if hooks:
+        head.append(f'import {{ {", ".join(hooks)} }} from "react";')
+    types = [t for t in ("Student", "Course", "Enrollment") if re.search(rf"\b{t}\b", code)]
+    if types:
+        head.append(f'import type {{ {", ".join(types)} }} from "../types";')
+    head.append('import { api } from "../api";')
+
+    # `err` is unknown in strict mode
+    for v in set(re.findall(r"catch\s*\(\s*(\w+)", code)):
+        code = re.sub(rf"(?<!instanceof Error \? )\b{v}\.message\b",
+                      f"({v} as Error).message", code)
+
+    return "\n".join(head) + "\n" + code
+
+
 def npm_available() -> bool:
     return shutil.which("npm") is not None
 
@@ -375,7 +408,7 @@ Write the complete file {rel}.
 Requirements: {req}"""
         raw = llm.ask(prompt, temperature=0.1, system=FRONT_SYSTEM,
                       num_ctx=6144, num_predict=1800)
-        _write(d / rel, clean_tsx(raw))
+        _write(d / rel, fix_tsx(clean_tsx(raw), rel))
 
 
 # ---------------------------------------------------------------------- build
@@ -427,6 +460,6 @@ COMPILER ERRORS:
 Return the complete corrected file. Change only what is needed to fix the errors."""
         raw = llm.ask(prompt, temperature=0.1, system=FRONT_SYSTEM,
                       num_ctx=6144, num_predict=1800)
-        path.write_text(clean_tsx(raw), encoding="utf-8")
+        path.write_text(fix_tsx(clean_tsx(raw), rel), encoding="utf-8")
         fixed.append(rel)
     return fixed
