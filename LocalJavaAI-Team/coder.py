@@ -334,7 +334,7 @@ def run_maven(project_dir: Path) -> tuple[bool, str]:
 
 
 _DETAIL = re.compile(r"^(?:\[ERROR\])?\s+(symbol|location|required|found|reason):")
-_ERR = re.compile(r"\[ERROR\]\s+(?P<file>.+?\.java):\[\d+,\d+\]")
+_ERR = re.compile(r"\[ERROR\]\s+(?P<file>.+?\.java):\[(?P<line>\d+),\d+\]\s*(?P<msg>.*)")
 
 
 def parse_errors(log: str) -> dict[str, str]:
@@ -354,6 +354,30 @@ def parse_errors(log: str) -> dict[str, str]:
                 break
         result.setdefault(fname, []).extend(block)
     return {f: "\n".join(dict.fromkeys(errs))[:2500] for f, errs in result.items()}
+
+
+def summarize_errors(log: str, limit: int = 20) -> list[str]:
+    """Short, unique one-line problems for the terminal (compile errors and failed tests)."""
+    lines = log.splitlines()
+    found: dict[str, None] = {}
+    for i, line in enumerate(lines):
+        m = _ERR.search(line)
+        if m:
+            fname = re.split(r"[\\/]", m.group("file"))[-1]
+            detail = "".join(
+                " | " + re.sub(r"^\[ERROR\]\s*", "", nxt.strip())
+                for nxt in lines[i + 1:i + 3] if _DETAIL.match(nxt)
+            )
+            found[f"{fname}:{m.group('line')} {m.group('msg').strip()}{detail}"] = None
+        elif line.startswith("[ERROR]") and "<<<" in line and re.search(r"\b\w+Test\.\w+", line):
+            test = re.search(r"\b(\w+Test)\.(\w+)", line)
+            reason = lines[i + 1].strip() if i + 1 < len(lines) else ""   # the exception line
+            found[f"{test.group(1)}.{test.group(2)}  ->  {reason[:230]}"] = None
+        elif line.startswith("[ERROR]") and re.search(r"\b\w+Test\.\w+(?::\d+)?\s", line):
+            found[re.sub(r"^\[ERROR\]\s*", "", line.strip())] = None
+        elif "Tests run:" in line and "Time elapsed" not in line and "Failures: 0, Errors: 0" not in line:
+            found[re.sub(r"^\[ERROR\]\s*", "", line.strip())] = None
+    return list(found)[:limit]
 
 
 def _related_sources(project_dir: Path, errs: str, own_name: str) -> str:

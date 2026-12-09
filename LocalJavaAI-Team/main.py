@@ -1,6 +1,7 @@
 import sys
 
 import coder
+import frontend
 from workflow import new_state, workflow
 
 # Optional flags:
@@ -36,8 +37,14 @@ for name, key in [
     (out / name).write_text(result[key] or "(none)", encoding="utf-8")
 
 
-def tail(text: str, n: int = 20) -> str:
-    return "\n".join(text.splitlines()[-n:])
+def show_problems(items: list[str], log: str, log_name: str) -> None:
+    """Print a short list of unique problems (or the log end if none were recognised)."""
+    print(f"\nProblems (full log: output/{log_name}):")
+    if items:
+        for item in items:
+            print("  -", item)
+    else:
+        print("\n".join(log.splitlines()[-15:]))
 
 
 print("\n========== DESIGN REVIEW ==========")
@@ -53,14 +60,12 @@ else:
     print("Compile         :", "SUCCESS" if result["build_ok"] else "FAILED",
           f"({result['code_round']} fix rounds)")
     if not result["build_ok"]:
-        print("\nLast build output (full log in output/build_log.txt):")
-        print(tail(result["build_log"], 25))
+        show_problems(coder.summarize_errors(result["build_log"]), result["build_log"], "build_log.txt")
     elif result["run_tests"]:
         print("Unit tests      :", "PASSED" if result["test_ok"] else "FAILED",
               f"({result['test_round']} fix rounds)")
         if not result["test_ok"]:
-            print("\nLast test output (full log in output/test_log.txt):")
-            print(tail(result["test_log"], 25))
+            show_problems(coder.summarize_errors(result["test_log"]), result["test_log"], "test_log.txt")
     else:
         print("Unit tests      : skipped (--no-tests)")
 
@@ -74,8 +79,7 @@ if result["build_ok"]:
         print("Build           :", "SUCCESS" if result["front_ok"] else "FAILED",
               f"({result['front_round']} fix rounds)")
         if not result["front_ok"]:
-            print("\nLast build output (full log in output/front_log.txt):")
-            print(tail(result["front_log"], 25))
+            show_problems(frontend.summarize_errors(result["front_log"]), result["front_log"], "front_log.txt")
 
     print("\n========== PUBLISH ==========")
     print(result["publish_message"])

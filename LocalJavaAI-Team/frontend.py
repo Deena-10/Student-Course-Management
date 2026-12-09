@@ -4,7 +4,6 @@
   from templates, because a wrong type or URL there breaks every page.
 - The four UI files (3 pages + App.tsx) are written by the local LLM against
   the exact types and API client shown to it.
-- Imports in the page files are rewritten by Python (see fix_tsx).
 - `npm run build` (tsc + vite) is the check; type errors go back to the LLM.
 """
 import re
@@ -64,7 +63,8 @@ TSCONFIG = """{
     "isolatedModules": true,
     "noEmit": true,
     "jsx": "react-jsx",
-    "strict": true
+    "strict": true,
+    "useUnknownInCatchVariables": false
   },
   "include": ["src"]
 }
@@ -269,13 +269,12 @@ The API address defaults to `http://localhost:8080`. Override it with the
 FRONT_CONTRACT = f"""FRONTEND CONTRACT (every file must follow it exactly):
 - React 18 function components with hooks, TypeScript strict mode, Vite.
   Do not install or import any library except "react" and the project files.
-- Never use the type `any`.
-- Import types from "../types" (pages) and the API client from "../api" (pages).
-  Use ONLY the functions that exist in api.ts below.
-- CSS class names are plain strings for className. They are NOT types or
-  components, so never import them. Allowed: container, nav, tab, active, card,
-  form-row, btn, btn-danger, error. Plain table, th, td, input and select
-  elements are already styled.
+- Do NOT write any import lines. React hooks, the types (Student, Course, Enrollment),
+  the `api` client and the page components are imported for you automatically.
+- Use ONLY the functions that exist in api.ts below.
+- Use only these CSS class names (they are defined in index.css): container, nav,
+  tab, active, card, form-row, btn, btn-danger, error. Plain table, th, td, input
+  and select elements are already styled.
 - When catching an error show: err instanceof Error ? err.message : "Something went wrong".
 
 src/types.ts:
@@ -342,35 +341,61 @@ def clean_tsx(raw: str) -> str:
     return code + "\n"
 
 
-def fix_tsx(code: str, rel: str) -> str:
-    """Correct imports and error types in page files."""
-    if "/pages/" not in rel:
-        return code
+_HOOKS = ("useState", "useEffect", "useMemo", "useCallback", "useRef")
+_TYPES = ("Student", "Course", "Enrollment")
+_PAGES = ("StudentsPage", "CoursesPage", "EnrollmentsPage")
+_FROM = re.compile(r"""from\s+["']([^"']+)["']""")
+_OWN_IMPORTS = ("react", "../types", "./types", "../api", "./api")
 
-    # remove the model's imports, then add correct ones
-    code = re.sub(
-        r"""(?m)^\s*import\s[^;'"]*?from\s*["'](?:react|\.\./types|\.\./api)["'];?[ \t]*\n?""",
-        "", code)
 
-    head = []
-    if re.search(r"\bReact\.", code):
-        head.append('import React from "react";')
-    hooks = [h for h in ("useState", "useEffect", "useCallback", "useMemo", "useRef",
-                         "FormEvent", "ChangeEvent")
-             if re.search(rf"(?<![\w.]){h}\b", code)]
-    if hooks:
-        head.append(f'import {{ {", ".join(hooks)} }} from "react";')
-    types = [t for t in ("Student", "Course", "Enrollment") if re.search(rf"\b{t}\b", code)]
+def normalize_tsx(code: str, rel: str) -> str:
+    """Replace the model's project imports with correct ones.
+
+    Small models often import types from the wrong file, or import CSS class names as
+    types. Plain code is more reliable here, so we remove those imports and add the
+    right ones based on what the file really uses.
+    """
+    lines, kept, i = code.splitlines(), [], 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith("import "):
+            stmt = [lines[i]]
+            while (i + 1 < len(lines) and not _FROM.search(stmt[-1])
+                   and not re.match(r"""\s*import\s+["']""", stmt[-1])):
+                i += 1
+                stmt.append(lines[i])
+            text = "\n".join(stmt)
+            m = _FROM.search(text)
+            src = m.group(1) if m else ""
+            if not (src in _OWN_IMPORTS or src.startswith(("./pages/", "../pages/"))):
+                kept.append(text)                       # keep other imports (e.g. a css file)
+        else:
+            kept.append(lines[i])
+        i += 1
+    body = "\n".join(kept).strip("\n")
+
+    prefix = "../" if rel.startswith("src/pages/") else "./"
+    header: list[str] = []
+
+    hooks = [h for h in _HOOKS if re.search(rf"\b{h}\b", body)]
+    uses_react = re.search(r"\bReact\b", body) is not None
+    if uses_react or hooks:
+        names = f"{{ {', '.join(hooks)} }}" if hooks else ""
+        default = "React" if uses_react else ""
+        header.append(f'import {", ".join(x for x in (default, names) if x)} from "react";')
+
+    types = [t for t in _TYPES
+             if re.search(rf"\b{t}\b", body)
+             and not re.search(rf"\b(?:interface|type|class)\s+{t}\b", body)]
     if types:
-        head.append(f'import type {{ {", ".join(types)} }} from "../types";')
-    head.append('import { api } from "../api";')
+        header.append(f'import type {{ {", ".join(types)} }} from "{prefix}types";')
+    if re.search(r"\bapi\.", body):
+        header.append(f'import {{ api }} from "{prefix}api";')
+    if rel == "src/App.tsx":
+        for page in _PAGES:
+            if re.search(rf"\b{page}\b", body):
+                header.append(f'import {page} from "./pages/{page}";')
 
-    # `err` is unknown in strict mode
-    for v in set(re.findall(r"catch\s*\(\s*(\w+)", code)):
-        code = re.sub(rf"(?<!instanceof Error \? )\b{v}\.message\b",
-                      f"({v} as Error).message", code)
-
-    return "\n".join(head) + "\n" + code
+    return "\n".join(header + ([""] if header else []) + [body]) + "\n"
 
 
 def npm_available() -> bool:
@@ -408,7 +433,7 @@ Write the complete file {rel}.
 Requirements: {req}"""
         raw = llm.ask(prompt, temperature=0.1, system=FRONT_SYSTEM,
                       num_ctx=6144, num_predict=1800)
-        _write(d / rel, fix_tsx(clean_tsx(raw), rel))
+        _write(d / rel, normalize_tsx(clean_tsx(raw), rel))
 
 
 # ---------------------------------------------------------------------- build
@@ -425,6 +450,12 @@ def run_build(project_dir: Path) -> tuple[bool, str]:
 # tsc prints: src/pages/StudentsPage.tsx(12,5): error TS2322: message
 _TSC = re.compile(r"(?P<file>src[\\/][^\s(]+\.tsx?)\(\d+,\d+\):\s*error\s+(?P<msg>.*)")
 _FIXABLE = {rel for rel, _, _ in FRONT_FILES}
+
+
+def summarize_errors(log: str, limit: int = 12) -> list[str]:
+    """Short, unique TypeScript error lines for the terminal."""
+    found = dict.fromkeys(l.strip() for l in log.splitlines() if " error TS" in l)
+    return list(found)[:limit]
 
 
 def parse_errors(log: str) -> dict[str, str]:
@@ -460,6 +491,6 @@ COMPILER ERRORS:
 Return the complete corrected file. Change only what is needed to fix the errors."""
         raw = llm.ask(prompt, temperature=0.1, system=FRONT_SYSTEM,
                       num_ctx=6144, num_predict=1800)
-        path.write_text(fix_tsx(clean_tsx(raw), rel), encoding="utf-8")
+        path.write_text(normalize_tsx(clean_tsx(raw), rel), encoding="utf-8")
         fixed.append(rel)
     return fixed
